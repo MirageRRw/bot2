@@ -15,9 +15,13 @@ const SANCTIONS_CHANNEL = process.env.SANCTIONS_CHANNEL_ID || '15542305686009979
 const AVIS_CHANNEL = process.env.AVIS_CHANNEL_ID || '';       // vide = le salon où la commande est tapée
 const RC_CHANNEL = process.env.RC_CHANNEL_ID || '';           // vide = le salon où la commande est tapée
 const WELCOME_CHANNEL = process.env.WELCOME_CHANNEL_ID || ''; // vide = salon dont le nom contient « bienvenue »
+const RADIO_CHANNEL = process.env.RADIO_CHANNEL_ID || '';     // vide = salon vocal dont le nom contient « radio »
+const CLIENT_ROLE = process.env.CLIENT_ROLE_ID || '';         // vide = rôle nommé « Client »
 const PORT = Number(process.env.PORT || 3000);
+const GRADES = ['Patron', 'Co-patron', 'Ressources Humaines', 'Manager', 'Mécanicien Naval', 'Vendeur confirmé', 'Vendeur en test'];
+const norm = (s) => String(s).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers] });
+const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildVoiceStates] });
 const guild = () => client.guilds.cache.get(GUILD_ID);
 const EPH = MessageFlags.Ephemeral;
 
@@ -72,12 +76,18 @@ async function createCasier(member) {
       reason: 'Nouvel employé',
       permissionOverwrites: [
         { id: g.id, deny: [P.ViewChannel] },
-        { id: member.id, allow: [P.ViewChannel, P.ReadMessageHistory], deny: [P.SendMessages, P.AddReactions] },
+        { id: member.id, allow: [P.ViewChannel, P.ReadMessageHistory, P.SendMessages, P.AttachFiles] },
         { id: STAFF_ROLE, allow: [P.ViewChannel, P.SendMessages, P.ReadMessageHistory] },
         { id: client.user.id, allow: [P.ViewChannel, P.SendMessages, P.ReadMessageHistory, P.EmbedLinks, P.ManageWebhooks, P.ManageChannels] },
       ],
     });
     created = true;
+  }
+  if (!created) {   // casiers existants : l'employé doit pouvoir y écrire
+    const ow = channel.permissionOverwrites.cache.get(member.id);
+    if (!ow || !ow.allow.has(P.SendMessages) || ow.deny.has(P.SendMessages)) {
+      await channel.permissionOverwrites.edit(member.id, { ViewChannel: true, ReadMessageHistory: true, SendMessages: true, AddReactions: null, AttachFiles: true }).catch((err) => console.error('Droits casier :', err.message));
+    }
   }
   await ensureWebhook(channel);
   if (created) {
@@ -150,6 +160,32 @@ async function syncFiches(g) {
     (failed ? `• ⚠️ ${failed} erreur(s), voir les logs du bot\n` : '');
 }
 
+// ---------- Grades : le rôle Discord de l'employé devient son grade sur le site ----------
+function gradeOf(member) {
+  const names = member.roles.cache.filter((r) => r.id !== member.guild.id).map((r) => norm(r.name));
+  return GRADES.find((g) => names.includes(norm(g))) ?? (names.includes('vendeur') ? 'Vendeur confirmé' : null);
+}
+async function syncMemberGrade(member) {
+  const grade = gradeOf(member);
+  if (!grade) return null;
+  const res = await site({ action: 'set_grade', discord_id: member.id, grade, by: 'Rôle Discord' });
+  return res.ok ? grade : null;
+}
+async function syncAllGrades(g) {
+  const res = await site({ action: 'list' });
+  if (!res.ok) return;
+  const members = await g.members.fetch();
+  let n = 0;
+  for (const f of res.fiches) {
+    if (f.status !== 'approved') continue;
+    const m = members.get(f.discord_id), grade = m && gradeOf(m);
+    if (!grade || grade === f.title) continue;
+    const r = await site({ action: 'set_grade', discord_id: f.discord_id, grade, by: 'Rôle Discord' });
+    if (r.ok && r.changed) n++;
+  }
+  if (n) console.log(`Grades synchronisés avec le site : ${n}`);
+}
+
 // ---------- Virer ----------
 async function doFire(g, did, by) {
   const res = await site({ action: 'fire', discord_id: did, by });
@@ -189,7 +225,9 @@ async function onButton(i) {
   const res = await site({ action: 'approve', discord_id: did, by });
   if (!res.ok) return i.followUp({ content: `⚠️ Impossible : ${siteErr(res)}.`, flags: EPH });
   await finish(i, 0x137A4B, `✅ Acceptée par ${by}`);
-  await i.channel.send({ content: `✅ <@${did}> ta fiche a été **validée** ! Tu peux maintenant utiliser le site.`, allowedMentions: { users: [did] } });
+  const m = await i.guild.members.fetch(did).catch(() => null);
+  const grade = m ? await syncMemberGrade(m) : null;
+  await i.channel.send({ content: `✅ <@${did}> ta fiche a été **validée** ! Tu peux maintenant utiliser le site.` + (grade ? `\nGrade attribué d'après ton rôle Discord : **${grade}**.` : '\n⚠️ Aucun rôle de grade trouvé sur Discord : la direction doit te donner ton grade.'), allowedMentions: { users: [did] } });
 }
 async function onFireConfirm(i) {
   if (!isStaff(i)) return i.reply({ content: '⛔ Réservé à la direction.', flags: EPH });
@@ -239,7 +277,9 @@ const commands = [
   new SlashCommandBuilder().setName('check').setDescription('Vérifications')
     .addSubcommand((s) => s.setName('abs').setDescription('Absences en cours et à venir')),
   new SlashCommandBuilder().setName('ventes').setDescription('Statistiques de ventes')
-    .addSubcommand((s) => s.setName('total').setDescription('Publie le total de ventes de chaque employé')),
+    .addSubcommand((s) => s.setName('total').setDescription('Total des ventes de chaque employé (semaine en cours par défaut)')
+      .addIntegerOption((o) => o.setName('semaine').setDescription('0 = cette semaine, 1 = la semaine dernière, 2 = il y a 2 semaines…').setMinValue(0).setMaxValue(52))
+      .addStringOption((o) => o.setName('salon').setDescription('ID du salon où publier (sinon, visible par toi seul)').setMaxLength(25))),
 ].map((c) => c.setDefaultMemberPermissions(null).toJSON());
 
 // ---------- Sanctions, avis, service, absences, ventes ----------
@@ -298,23 +338,37 @@ async function cmdCheckAbs(i) {
   return i.editReply({ embeds: [embed] });
 }
 async function cmdVentes(i) {
-  const res = await site({ action: 'ventes_total' });
+  const week = i.options.getInteger('semaine') ?? 0, salonId = (i.options.getString('salon') ?? '').trim();
+  let target = null;
+  if (salonId) {
+    if (!/^\d{5,25}$/.test(salonId)) return i.editReply("⚠️ L'ID du salon doit être un nombre (clic droit sur le salon › Copier l'identifiant).");
+    target = await i.guild.channels.fetch(salonId).catch(() => null);
+    if (!target?.isTextBased?.()) return i.editReply('⚠️ Salon introuvable, ou je ne peux pas y écrire.');
+  }
+  const res = await site({ action: 'ventes_total', week });
   if (!res.ok) return i.editReply(`⚠️ Site : ${siteErr(res)}.`);
-  if (!res.employees.length) return i.editReply('ℹ️ Aucun employé avec un compte sur le site.');
   const money = (n) => new Intl.NumberFormat('fr-FR').format(n) + ' $';
+  const t = res.totals, label = `${frDate(res.start)} → ${frDate(res.end)}`;
   const lines = res.employees.map((x, n) => {
     const nom = `${x.prenom} ${x.nom}`.trim() || x.name;
-    return `**${n + 1}.** ${nom} (\`${x.discord_id}\`) · [Fiche](${SITE_URL}/fiches#${x.uid}) · **${x.count}** vente(s)` + (x.sold ? ` dont ${x.sold} vendue(s) · ${money(x.total)}` : '');
+    return `**${n + 1}.** ${nom} (\`${x.discord_id}\`) · [Fiche](${SITE_URL}/fiches#${x.uid}) · **${x.ventes}** vente(s)` +
+      (x.vendues ? ` (${x.vendues} vendue(s) · **${money(x.marge)}** ajoutés)` : '') + (x.factures ? ` · 🧾 ${x.factures} facture(s) ${money(x.factures_total)}` : '');
   });
   const chunks = []; let cur = '';
-  for (const l of lines) { if (cur.length + l.length > 3800) { chunks.push(cur); cur = ''; } cur += l + '\n'; }
-  if (cur) chunks.push(cur);
-  const sum = res.employees.reduce((a, x) => a + x.count, 0);
-  const embeds = chunks.map((c, n) => new EmbedBuilder().setColor(0x2F6FDE).setDescription(c)
-    .setTitle(n === 0 ? '📊 Total des ventes par employé' : null)
-    .setFooter(n === chunks.length - 1 ? { text: `${sum} vente(s) au total · hors annulées` } : null));
-  await i.channel.send({ embeds, allowedMentions: { parse: [] } });
-  return i.editReply('✅ Classement des ventes publié.');
+  for (const l of lines) { if (cur.length + l.length > 3500) { chunks.push(cur); cur = ''; } cur += l + '\n'; }
+  chunks.push(cur || 'Aucun employé avec un compte sur le site.');
+  const embeds = chunks.map((c, n) => {
+    const em = new EmbedBuilder().setColor(0x2F6FDE).setDescription(c);
+    if (n === 0) em.setTitle(`📊 Ventes · semaine du ${label}`);
+    if (n === chunks.length - 1) em.setFooter({ text: `${t.ventes} vente(s) · ${money(t.marge)} ajoutés à l'entreprise · factures ${money(t.factures_total)}` });
+    return em;
+  });
+  if (target) {
+    for (const em of embeds) await target.send({ embeds: [em], allowedMentions: { parse: [] } });
+    return i.editReply(`✅ Ventes de la semaine du ${label} publiées dans <#${target.id}>.`);
+  }
+  await i.editReply({ embeds: [embeds[0]] });
+  for (const em of embeds.slice(1)) await i.followUp({ embeds: [em], flags: EPH });
 }
 
 async function onCommand(i) {
@@ -370,6 +424,23 @@ client.on('guildMemberUpdate', async (oldM, newM) => {
   catch (err) { await alertStaff(`⚠️ Casier non créé pour <@${newM.id}> (${err.message}). Utilisez /casier creer.`); }
 });
 
+client.on('voiceStateUpdate', async (oldS, newS) => {
+  if (!newS.channelId || newS.channelId === oldS.channelId || newS.guild.id !== GUILD_ID) return;
+  const m = newS.member;
+  if (!m || m.user.bot || m.roles.cache.has(EMPLOYEE_ROLE)) return;   // les employés ne deviennent pas clients
+  const isRadio = RADIO_CHANNEL ? newS.channelId === RADIO_CHANNEL : norm(newS.channel?.name ?? '').includes('radio');
+  if (!isRadio) return;
+  const role = CLIENT_ROLE ? newS.guild.roles.cache.get(CLIENT_ROLE) : newS.guild.roles.cache.find((r) => norm(r.name) === 'client');
+  if (!role || m.roles.cache.has(role.id)) return;
+  await m.roles.add(role, 'A rejoint la radio').catch((err) => console.error('Rôle Client :', err.message));
+});
+
+client.on('guildMemberUpdate', async (oldM, newM) => {   // un rôle de grade change : on met à jour le site
+  if (newM.guild.id !== GUILD_ID || newM.user.bot) return;
+  if (!oldM.partial && oldM.roles.cache.size === newM.roles.cache.size && oldM.roles.cache.every((_, id) => newM.roles.cache.has(id))) return;
+  await syncMemberGrade(newM).catch((err) => console.error('Synchro grade :', err.message));
+});
+
 client.on('guildMemberAdd', async (m) => {
   if (m.guild.id !== GUILD_ID || m.user.bot) return;
   const ch = WELCOME_CHANNEL ? await m.guild.channels.fetch(WELCOME_CHANNEL).catch(() => null)
@@ -412,6 +483,8 @@ client.once('clientReady', async () => {
     try { if ((await ensureCasier(m)).created) made++; } catch (err) { console.error(err); }
   }
   console.log(`Bot prêt : ${client.user.tag} · ${made} casier(s) rattrapé(s)`);
+  await syncAllGrades(g).catch((err) => console.error('Synchro grades :', err.message));
+  setInterval(() => syncAllGrades(guild()).catch((err) => console.error('Synchro grades :', err.message)), 10 * 60 * 1000);
 });
 
 // ---------- Petit serveur HTTP : le site y envoie les fiches ----------
@@ -419,13 +492,13 @@ const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.
 http.createServer(async (req, res) => {
   const out = (code, o) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
   if (req.method === 'GET') return out(200, { ok: true });
-  if (req.method !== 'POST' || req.url !== '/fiche') return out(404, { ok: false });
+  if (req.method !== 'POST' || !['/fiche', '/sync'].includes(req.url)) return out(404, { ok: false });
   if (!same(String(req.headers['x-api-key'] ?? ''), API_KEY)) return out(401, { ok: false });
   try {
     const body = JSON.parse(Buffer.concat(await req.toArray()).toString() || '{}');
     const member = await guild().members.fetch(String(body.discord_id)).catch(() => null);
     if (!member) return out(404, { ok: false, error: 'membre introuvable' });
-    await postFiche(member, body.profile ?? {});
+    if (req.url === '/sync') await syncMemberGrade(member); else await postFiche(member, body.profile ?? {});
     out(200, { ok: true });
   } catch (err) { console.error(err); await alertStaff(`⚠️ Fiche non postée : ${err.message}`); out(500, { ok: false }); }
 }).listen(PORT, () => console.log('Serveur HTTP du bot sur le port ' + PORT));
