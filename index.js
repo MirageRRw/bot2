@@ -278,7 +278,7 @@ const commands = [
     .addSubcommand((s) => s.setName('abs').setDescription('Absences en cours et à venir')),
   new SlashCommandBuilder().setName('ventes').setDescription('Statistiques de ventes')
     .addSubcommand((s) => s.setName('total').setDescription('Total des ventes de chaque employé (semaine en cours par défaut)')
-      .addIntegerOption((o) => o.setName('semaine').setDescription('0 = cette semaine, 1 = la semaine dernière, 2 = il y a 2 semaines…').setMinValue(0).setMaxValue(52))
+      .addIntegerOption((o) => o.setName('semaine').setDescription('Quelle semaine ? Choisis dans la liste (cette semaine par défaut)').setAutocomplete(true))
       .addStringOption((o) => o.setName('salon').setDescription('ID du salon où publier (sinon, visible par toi seul)').setMaxLength(25))),
 ].map((c) => c.setDefaultMemberPermissions(null).toJSON());
 
@@ -337,8 +337,22 @@ async function cmdCheckAbs(i) {
     .setFooter({ text: 'Données du site · onglet Absences' });
   return i.editReply({ embeds: [embed] });
 }
+/** Liste des semaines proposées par /ventes total (du lundi au dimanche, heure de Paris). */
+function weekChoices(query) {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris' }).format(new Date());
+  const add = (d, n) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+  const monday = add(today, -((new Date(today + 'T00:00:00Z').getUTCDay() + 6) % 7));
+  const short = (d) => d.slice(8, 10) + '/' + d.slice(5, 7);
+  const all = Array.from({ length: 25 }, (_, n) => {
+    const start = add(monday, -7 * n), when = n === 0 ? 'Cette semaine' : n === 1 ? 'Semaine dernière' : `Il y a ${n} semaines`;
+    return { name: `${when} · ${short(start)} → ${short(add(start, 6))}`, value: n };
+  });
+  const q = String(query ?? '').trim().toLowerCase();
+  return (q ? all.filter((c) => c.name.toLowerCase().includes(q) || String(c.value) === q) : all).slice(0, 25);
+}
+
 async function cmdVentes(i) {
-  const week = i.options.getInteger('semaine') ?? 0, salonId = (i.options.getString('salon') ?? '').trim();
+  const week = Math.max(0, Math.min(104, i.options.getInteger('semaine') ?? 0)), salonId = (i.options.getString('salon') ?? '').trim();
   let target = null;
   if (salonId) {
     if (!/^\d{5,25}$/.test(salonId)) return i.editReply("⚠️ L'ID du salon doit être un nombre (clic droit sur le salon › Copier l'identifiant).");
@@ -455,7 +469,8 @@ client.on('guildMemberAdd', async (m) => {
 
 client.on('interactionCreate', async (i) => {
   try {
-    if (i.isChatInputCommand()) await onCommand(i);
+    if (i.isAutocomplete()) { if (i.commandName === 'ventes') await i.respond(weekChoices(i.options.getFocused())); }
+    else if (i.isChatInputCommand()) await onCommand(i);
     else if (i.isButton() && i.customId.startsWith('fiche:')) await onButton(i);
     else if (i.isButton() && i.customId.startsWith('firego:')) await onFireConfirm(i);
     else if (i.isModalSubmit() && i.customId.startsWith('refuse:')) await onRefuse(i);
