@@ -3,25 +3,30 @@ import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import {
   Client, GatewayIntentBits, ChannelType, PermissionFlagsBits as P, EmbedBuilder, ActionRowBuilder, ButtonBuilder,
-  ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, SlashCommandBuilder, MessageFlags,
+  ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, SlashCommandBuilder, MessageFlags, Partials,
 } from 'discord.js';
+import * as lib from './lib.js';
+import * as mSite from './m-site.js';
+import * as mMod from './m-mod.js';
+import * as mReports from './m-reports.js';
+import * as mEmbed from './m-embed.js';
+const MODS = [mSite, mMod, mReports, mEmbed];   // chaque module apporte ses commandes et ses gestionnaires
 
 const need = (k) => { const v = process.env[k]; if (!v) { console.error(`Variable manquante : ${k}`); process.exit(1); } return v; };
 const TOKEN = need('DISCORD_TOKEN').trim().replace(/^["']|["']$/g, '').replace(/^Bot\s+/i, ''), GUILD_ID = need('GUILD_ID'), CATEGORY_ID = need('CATEGORY_ID');
 const EMPLOYEE_ROLE = need('EMPLOYEE_ROLE_ID'), STAFF_ROLE = need('STAFF_ROLE_ID'), API_KEY = need('BOT_API_KEY');
 const SITE_URL = need('SITE_URL').replace(/\/+$/, '');
-const LOG_CHANNEL = process.env.LOG_CHANNEL_ID || '';
-const SANCTIONS_CHANNEL = process.env.SANCTIONS_CHANNEL_ID || '1554230568600997938';
-const AVIS_CHANNEL = process.env.AVIS_CHANNEL_ID || '';       // vide = le salon où la commande est tapée
-const RC_CHANNEL = process.env.RC_CHANNEL_ID || '';           // vide = le salon où la commande est tapée
-const WELCOME_CHANNEL = process.env.WELCOME_CHANNEL_ID || ''; // vide = salon dont le nom contient « bienvenue »
-const RADIO_CHANNEL = process.env.RADIO_CHANNEL_ID || '';     // vide = salon vocal dont le nom contient « radio »
-const CLIENT_ROLE = process.env.CLIENT_ROLE_ID || '';         // vide = rôle nommé « Client »
 const PORT = Number(process.env.PORT || 3000);
 const GRADES = ['Patron', 'Co-patron', 'Ressources Humaines', 'Manager', 'Mécanicien Naval', 'Vendeur confirmé', 'Vendeur en test'];
 const norm = (s) => String(s).normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildVoiceStates] });
+const MC = process.env.MESSAGE_CONTENT === '1';   // lecture du contenu des messages (logs de messages supprimés / modifiés) : option « Message Content Intent » du portail
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessages, ...(MC ? [GatewayIntentBits.MessageContent] : [])],
+  partials: [Partials.Message, Partials.Channel],
+});
+lib.state.client = client;
+mMod.setup(client);
 const guild = () => client.guilds.cache.get(GUILD_ID);
 const EPH = MessageFlags.Ephemeral;
 
@@ -38,8 +43,7 @@ const siteErr = (res) => ({ not_found: "cette personne n'a pas encore de compte 
 
 async function alertStaff(msg) {
   console.error(msg);
-  if (!LOG_CHANNEL) return;
-  const ch = await guild()?.channels.fetch(LOG_CHANNEL).catch(() => null);
+  const ch = await lib.chan(guild(), 'logs');
   ch?.send({ content: msg.slice(0, 1900), allowedMentions: { parse: [] } }).catch(() => {});
 }
 
@@ -263,7 +267,8 @@ const commands = [
       .addChoices({ name: 'Avertissement', value: 'Avertissement' }, { name: 'Blâme', value: 'Blâme' }, { name: 'Convocation', value: 'Convocation' }))
     .addUserOption((o) => o.setName('membre').setDescription("L'employé sanctionné").setRequired(true))
     .addStringOption((o) => o.setName('motif').setDescription('Motif de la sanction').setRequired(true).setMaxLength(500))
-    .addStringOption((o) => o.setName('date').setDescription('Convocation : date et heure (ex. demain 21h)').setMaxLength(80))
+    .addStringOption((o) => o.setName('date').setDescription('Convocation : date (JJ/MM/AAAA ou « demain »)').setMaxLength(30))
+    .addStringOption((o) => o.setName('heure').setDescription('Convocation : heure (ex. 21h30)').setMaxLength(10))
     .addStringOption((o) => o.setName('lieu').setDescription('Convocation : lieu').setMaxLength(80)),
   new SlashCommandBuilder().setName('avis').setDescription('Donne ton avis')
     .addIntegerOption((o) => o.setName('note').setDescription('Note de 1 à 5').setRequired(true).setMinValue(1).setMaxValue(5))
@@ -290,13 +295,18 @@ const SANCTION = {
 };
 async function cmdSanction(i) {
   const type = i.options.getString('type'), user = i.options.getUser('membre'), reason = i.options.getString('motif');
-  const date = i.options.getString('date'), lieu = i.options.getString('lieu');
-  if (type === 'Convocation' && !date) return i.editReply('⚠️ Pour une convocation, indique la **date** (et le lieu) dans les options de la commande.');
-  const convoc = type === 'Convocation' ? [date, lieu].filter(Boolean).join(' · ') : '';
+  const lieu = i.options.getString('lieu');
+  let convoc = '', convocAt = '';
+  if (type === 'Convocation') {
+    const d = lib.parseDate(i.options.getString('date')), h = lib.parseTime(i.options.getString('heure'));
+    if (!d || !h) return i.editReply('⚠️ Pour une convocation, indique la **date** (ex. 28/11/2026 ou « demain ») et l’**heure** (ex. 21h30) : un rappel part 1 h avant.');
+    convocAt = `${d} ${h}`;
+    convoc = `${lib.frDate(d)} à ${h.replace(':', 'h')}` + (lieu ? ` · ${lieu}` : '');
+  }
   const by = i.user.displayName, cfg = SANCTION[type];
-  const ch = await i.guild.channels.fetch(SANCTIONS_CHANNEL).catch(() => null);
-  if (!ch) return i.editReply('⚠️ Salon des sanctions introuvable (variable SANCTIONS_CHANNEL_ID).');
-  const res = await site({ action: 'sanction', discord_id: user.id, type, reason, convoc, by });
+  const ch = await lib.chan(i.guild, 'sanctions');
+  if (!ch) return i.editReply('⚠️ Salon des sanctions introuvable : règle-le avec /config salon sanctions.');
+  const res = await site({ action: 'sanction', discord_id: user.id, type, reason, convoc, convoc_at: convocAt, by });
   const embed = new EmbedBuilder().setColor(cfg.color).setTitle(`${cfg.icon} ${type}`)
     .setDescription(`Employé concerné : <@${user.id}>`).addFields({ name: 'Motif', value: reason });
   if (convoc) embed.addFields({ name: 'Convocation', value: convoc });
@@ -310,7 +320,7 @@ async function cmdAvis(i) {
     .setDescription(`${'⭐'.repeat(note)}${'☆'.repeat(5 - note)}  **${note}/5**\n\n${msg}`)
     .setFooter({ text: `Avis de ${i.user.displayName}` }).setTimestamp();
   if (emp) embed.addFields({ name: 'Employé concerné', value: `<@${emp.id}>` });
-  const ch = (AVIS_CHANNEL && await i.guild.channels.fetch(AVIS_CHANNEL).catch(() => null)) || i.channel;
+  const ch = (await lib.chan(i.guild, 'avis')) || i.channel;
   await ch.send({ embeds: [embed], allowedMentions: { parse: [] } });
   return i.editReply('✅ Merci pour ton avis !');
 }
@@ -323,7 +333,7 @@ async function cmdRc(i) {
       : "Les recrutements de **Docktease** sont **fermés** pour le moment. Merci de ne pas envoyer de candidature : la prochaine ouverture sera annoncée ici.")
     .setFooter({ text: `Annoncé par ${i.user.displayName}` }).setTimestamp();
   if (details) embed.addFields({ name: 'Informations', value: details });
-  const ch = (RC_CHANNEL && await i.guild.channels.fetch(RC_CHANNEL).catch(() => null)) || i.channel;
+  const ch = (await lib.chan(i.guild, 'rc')) || i.channel;
   await ch.send({ content: '@everyone', embeds: [embed], allowedMentions: { parse: ['everyone'] } });
   return i.editReply(on ? '✅ RC ON publié : recrutements ouverts.' : '✅ RC OFF publié : recrutements fermés.');
 }
@@ -442,9 +452,9 @@ client.on('voiceStateUpdate', async (oldS, newS) => {
   if (!newS.channelId || newS.channelId === oldS.channelId || newS.guild.id !== GUILD_ID) return;
   const m = newS.member;
   if (!m || m.user.bot || m.roles.cache.has(EMPLOYEE_ROLE)) return;   // les employés ne deviennent pas clients
-  const isRadio = RADIO_CHANNEL ? newS.channelId === RADIO_CHANNEL : norm(newS.channel?.name ?? '').includes('radio');
+  const radioId = lib.chanId('radio'), isRadio = radioId ? newS.channelId === radioId : norm(newS.channel?.name ?? '').includes('radio');
   if (!isRadio) return;
-  const role = CLIENT_ROLE ? newS.guild.roles.cache.get(CLIENT_ROLE) : newS.guild.roles.cache.find((r) => norm(r.name) === 'client');
+  const role = lib.chanId('client_role') ? newS.guild.roles.cache.get(lib.chanId('client_role')) : newS.guild.roles.cache.find((r) => norm(r.name) === 'client');
   if (!role || m.roles.cache.has(role.id)) return;
   await m.roles.add(role, 'A rejoint la radio').catch((err) => console.error('Rôle Client :', err.message));
 });
@@ -457,8 +467,8 @@ client.on('guildMemberUpdate', async (oldM, newM) => {   // un rôle de grade ch
 
 client.on('guildMemberAdd', async (m) => {
   if (m.guild.id !== GUILD_ID || m.user.bot) return;
-  const ch = WELCOME_CHANNEL ? await m.guild.channels.fetch(WELCOME_CHANNEL).catch(() => null)
-    : m.guild.channels.cache.find((c) => c.type === ChannelType.GuildText && /bienvenue/i.test(c.name.normalize('NFKD')));
+  const ch = (await lib.chan(m.guild, 'bienvenue'))
+    ?? m.guild.channels.cache.find((c) => c.type === ChannelType.GuildText && /bienvenue/i.test(c.name.normalize('NFKD')));
   if (!ch) return;
   const embed = new EmbedBuilder().setColor(0x2F6FDE).setTitle('👋 Bienvenue sur Docktease !')
     .setDescription(`Bienvenue <@${m.id}>, tu es notre **${m.guild.memberCount}e** membre !\n\n` +
@@ -469,6 +479,7 @@ client.on('guildMemberAdd', async (m) => {
 
 client.on('interactionCreate', async (i) => {
   try {
+    for (const m of MODS) if (await m.interaction(i)) return;
     if (i.isAutocomplete()) { if (i.commandName === 'ventes') await i.respond(weekChoices(i.options.getFocused())); }
     else if (i.isChatInputCommand()) await onCommand(i);
     else if (i.isButton() && i.customId.startsWith('fiche:')) await onButton(i);
@@ -485,7 +496,8 @@ client.once('clientReady', async () => {
   const g = guild();
   if (!g) { console.error('Le bot n’est pas dans ce serveur (GUILD_ID incorrect ?)'); process.exit(1); }
   try {
-    const set = await g.commands.set(commands);
+    await lib.loadConfig(); await lib.refreshCatalogue();
+    const set = await g.commands.set([...commands, ...MODS.flatMap((m) => m.commands.map((c) => c.toJSON()))]);
     console.log('Commandes enregistrées : ' + [...set.values()].map((c) => '/' + c.name).join(' '));
   } catch (err) {
     console.error('⚠️ Commandes NON enregistrées : ' + err.message, JSON.stringify(err.rawError?.errors ?? {}).slice(0, 800));
@@ -500,17 +512,32 @@ client.once('clientReady', async () => {
   console.log(`Bot prêt : ${client.user.tag} · ${made} casier(s) rattrapé(s)`);
   await syncAllGrades(g).catch((err) => console.error('Synchro grades :', err.message));
   setInterval(() => syncAllGrades(guild()).catch((err) => console.error('Synchro grades :', err.message)), 10 * 60 * 1000);
+  await mReports.lockReports(g);   // le salon des rapports n'est visible que par la direction
+  mSite.start();                    // fermeture auto du service, rappels de convocation, catalogue
 });
+
+// ---------- Évènements envoyés par le site (service, annonces, blacklist) ----------
+async function handleEvent(b) {
+  const g = guild();
+  if (b.type === 'service') await mSite.postService(g, String(b.discord_id ?? ''), !!b.on, b.ms ?? 0);
+  else if (b.type === 'annonce') await mSite.postAnnonce(g, b);
+  else if (b.type === 'blacklist') {
+    const done = await mMod.banBlacklisted(g, String(b.discord_id), b.reason);
+    await lib.logToChannel(new EmbedBuilder().setColor(0xB3261E).setTitle('🚫 Blacklist (depuis le site)').setTimestamp()
+      .setDescription(`\`${b.discord_id}\` ajouté par ${b.by} : ${b.reason}\n${done ? 'Banni du serveur.' : 'Pas banni (absent du serveur ou permission manquante).'}`));
+  }
+}
 
 // ---------- Petit serveur HTTP : le site y envoie les fiches ----------
 const same = (a, b) => { const x = Buffer.from(a), y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
 http.createServer(async (req, res) => {
   const out = (code, o) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
   if (req.method === 'GET') return out(200, { ok: true });
-  if (req.method !== 'POST' || !['/fiche', '/sync'].includes(req.url)) return out(404, { ok: false });
+  if (req.method !== 'POST' || !['/fiche', '/sync', '/event'].includes(req.url)) return out(404, { ok: false });
   if (!same(String(req.headers['x-api-key'] ?? ''), API_KEY)) return out(401, { ok: false });
   try {
     const body = JSON.parse(Buffer.concat(await req.toArray()).toString() || '{}');
+    if (req.url === '/event') { await handleEvent(body); return out(200, { ok: true }); }
     const member = await guild().members.fetch(String(body.discord_id)).catch(() => null);
     if (!member) return out(404, { ok: false, error: 'membre introuvable' });
     if (req.url === '/sync') await syncMemberGrade(member); else await postFiche(member, body.profile ?? {});
