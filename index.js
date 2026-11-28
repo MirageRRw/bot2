@@ -185,6 +185,7 @@ var commands = [
   )).addStringOption((o) => strOpt(o, "du", "Premier jour (JJ/MM/AAAA ou \xAB demain \xBB)", true)).addStringOption((o) => strOpt(o, "au", "Dernier jour (JJ/MM/AAAA)", true)),
   new SlashCommandBuilder().setName("note").setDescription("Envoie une note de frais").addStringOption((o) => strOpt(o, "motif", "Motif de la d\xE9pense", true).setMaxLength(200)).addNumberOption((o) => o.setName("montant").setDescription("Montant en $").setRequired(true).setMinValue(1)),
   new SlashCommandBuilder().setName("prestations").setDescription("Les prestations disponibles et leurs prix"),
+  new SlashCommandBuilder().setName("aide").setDescription("Liste toutes les commandes du bot et \xE0 quoi elles servent"),
   new SlashCommandBuilder().setName("effectif").setDescription("Liste l'effectif de l'entreprise"),
   new SlashCommandBuilder().setName("fiche").setDescription("Affiche une fiche employ\xE9 (la tienne par d\xE9faut)").addUserOption((o) => o.setName("membre").setDescription("Employ\xE9 (r\xE9serv\xE9 \xE0 la direction)")),
   new SlashCommandBuilder().setName("grade").setDescription("Change le grade d'un employ\xE9 (site + r\xF4le Discord)").addUserOption((o) => o.setName("membre").setDescription("L'employ\xE9").setRequired(true)).addStringOption((o) => strOpt(o, "grade", "Nouveau grade", true).addChoices(...GRADES.map((g) => ({ name: g, value: g })))),
@@ -272,6 +273,34 @@ var handlers = {
       `\u{1FAE7} **Bouteille d'oxyg\xE8ne** \xB7 ${money(p.oxy)} l'unit\xE9`
     ].join("\n")).setFooter({ text: "Facturer avec /facture" });
     return i.editReply({ embeds: [e] });
+  },
+  async aide(i) {
+    const all = [...commands, ...commands6, ...MODS.flatMap((m) => m.commands)].map((c) => c.toJSON());
+    const seen = /* @__PURE__ */ new Set(), lines = [];
+    for (const c of all.sort((x, y) => x.name.localeCompare(y.name))) {
+      if (seen.has(c.name)) continue;
+      seen.add(c.name);
+      const subs = (c.options ?? []).filter((o) => o.type === 1 || o.type === 2);
+      if (!subs.length) lines.push(`**/${c.name}** \u2014 ${c.description}`);
+      else {
+        lines.push(`**/${c.name}** \u2014 ${c.description}`);
+        for (const o of subs) lines.push(`\u2003\u21B3 \`/${c.name} ${o.name}\` \u2014 ${o.description}`);
+      }
+    }
+    const pages = [];
+    let cur = "";
+    for (const l of lines) {
+      if (cur.length + l.length + 1 > 3800) { pages.push(cur); cur = ""; }
+      cur += l + "\n";
+    }
+    if (cur) pages.push(cur);
+    const embeds = pages.map((d, n) => {
+      const e = new EmbedBuilder().setColor(BLUE).setDescription(d);
+      if (n === 0) e.setTitle(`\u{1F4D8} Commandes du bot \xB7 ${seen.size}`);
+      if (n === pages.length - 1) e.setFooter({ text: "Les commandes marqu\xE9es \xAB direction \xBB sont r\xE9serv\xE9es au staff." });
+      return e;
+    });
+    await i.editReply({ embeds: embeds.slice(0, 10) });
   },
   async effectif(i) {
     const r = await site({ action: "cmd_effectif", as: i.user.id });
@@ -1411,6 +1440,59 @@ client.on("interactionCreate", async (i) => {
     });
   }
 });
+var statusLog = async (color, title, desc, wait = 4e3) => {
+  try {
+    const ch = await chan(guild2(), "logs");
+    if (!ch) return;
+    const dep = process.env.RAILWAY_DEPLOYMENT_ID ? ` \xB7 d\xE9ploiement \`${process.env.RAILWAY_DEPLOYMENT_ID.slice(0, 8)}\`` : "";
+    const e = new EmbedBuilder5().setColor(color).setTitle(title).setDescription(desc + dep).setTimestamp();
+    await Promise.race([ch.send({ embeds: [e], allowedMentions: { parse: [] } }), new Promise((r) => setTimeout(r, wait))]);
+  } catch (err) {
+    console.error("Log de statut :", err.message);
+  }
+};
+var downTimer = null, wasDown = false, stopping = false;
+client.on("shardDisconnect", (ev) => {
+  if (stopping) return;
+  console.error("Gateway d\xE9connect\xE9e (code " + ev?.code + ")");
+  clearTimeout(downTimer);
+  downTimer = setTimeout(() => {
+    wasDown = true;
+    statusLog(16098851, "\u{1F7E0} Connexion perdue", "Le bot a perdu la connexion \xE0 Discord, reconnexion en cours\u2026");
+  }, 3e4);
+});
+client.on("shardResume", () => {
+  clearTimeout(downTimer);
+  if (wasDown) {
+    wasDown = false;
+    statusLog(5763719, "\u{1F7E2} Reconnect\xE9", "Le bot est de nouveau connect\xE9 \xE0 Discord.");
+  }
+});
+var shutdown = async (sig) => {
+  if (stopping) return;
+  stopping = true;
+  console.log(sig + " re\xE7u : arr\xEAt du bot");
+  await statusLog(15548997, "\u{1F534} Bot hors ligne", "Arr\xEAt en cours (red\xE9ploiement, red\xE9marrage ou arr\xEAt manuel). Retour dans quelques instants s\u2019il s\u2019agit d\u2019un red\xE9ploiement.");
+  process.exit(0);
+};
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("uncaughtException", async (err) => {
+  console.error(err);
+  if (!stopping) {
+    stopping = true;
+    await statusLog(15548997, "\u{1F4A5} Crash du bot", ("```" + String(err?.stack || err).slice(0, 900) + "```"));
+  }
+  process.exit(1);
+});
+var lastRej = 0;
+process.on("unhandledRejection", (err) => {
+  console.error(err);
+  if (Date.now() - lastRej > 6e5) {
+    lastRej = Date.now();
+    statusLog(16098851, "\u26A0\uFE0F Erreur non g\xE9r\xE9e", ("```" + String(err?.message || err).slice(0, 900) + "```"));
+  }
+});
 client.once("clientReady", async () => {
   const g = guild2();
   if (!g) {
@@ -1437,6 +1519,7 @@ client.once("clientReady", async () => {
     }
   }
   console.log(`Bot pr\xEAt : ${client.user.tag} \xB7 ${made} casier(s) rattrap\xE9(s)`);
+  await statusLog(5763719, "\u{1F7E2} Bot en ligne", `${client.user.tag} est d\xE9marr\xE9 \xB7 ${made} casier(s) rattrap\xE9(s) \xB7 ${client.guilds.cache.get(GUILD_ID2)?.memberCount ?? "?"} membres`);
   await syncAllGrades(g).catch((err) => console.error("Synchro grades :", err.message));
   setInterval(() => syncAllGrades(guild2()).catch((err) => console.error("Synchro grades :", err.message)), 10 * 60 * 1e3);
   await lockReports(g);
