@@ -277,7 +277,7 @@ var handlers = {
     return i.editReply({ embeds: [e] });
   },
   async aide(i) {
-    const all = [...commands, ...commands6, ...MODS.flatMap((m) => m.commands)].map((c) => c.toJSON());
+    const all = [...commands, ...commands6, ...MODS.flatMap((m) => m.commands)].map((c) => typeof c?.toJSON === "function" ? c.toJSON() : c).filter((c) => c && c.name);
     const seen = /* @__PURE__ */ new Set(), lines = [];
     for (const c of all.sort((x, y) => x.name.localeCompare(y.name))) {
       if (seen.has(c.name)) continue;
