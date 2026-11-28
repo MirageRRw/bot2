@@ -27,7 +27,7 @@ import {
 // lib.js
 import { MessageFlags, PermissionFlagsBits as P } from "discord.js";
 var env = process.env;
-var EPH = MessageFlags.Ephemeral;
+var EPH = 0;
 var state = { client: null };
 var SITE_URL = (env.SITE_URL || "").replace(/\/+$/, "");
 var API_KEY = env.BOT_API_KEY || "";
@@ -934,7 +934,7 @@ var client = new Client({
 state.client = client;
 setup(client);
 var guild2 = () => client.guilds.cache.get(GUILD_ID2);
-var EPH2 = MessageFlags2.Ephemeral;
+var EPH2 = 0;
 async function site2(body) {
   try {
     const r = await fetch(SITE_URL2 + "/api-bot", {
