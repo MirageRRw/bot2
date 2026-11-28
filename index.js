@@ -184,6 +184,7 @@ var commands = [
     { name: "Autre", value: "Autre" }
   )).addStringOption((o) => strOpt(o, "du", "Premier jour (JJ/MM/AAAA ou \xAB demain \xBB)", true)).addStringOption((o) => strOpt(o, "au", "Dernier jour (JJ/MM/AAAA)", true)),
   new SlashCommandBuilder().setName("note").setDescription("Envoie une note de frais").addStringOption((o) => strOpt(o, "motif", "Motif de la d\xE9pense", true).setMaxLength(200)).addNumberOption((o) => o.setName("montant").setDescription("Montant en $").setRequired(true).setMinValue(1)),
+  new SlashCommandBuilder().setName("prestations").setDescription("Les prestations disponibles et leurs prix"),
   new SlashCommandBuilder().setName("effectif").setDescription("Liste l'effectif de l'entreprise"),
   new SlashCommandBuilder().setName("fiche").setDescription("Affiche une fiche employ\xE9 (la tienne par d\xE9faut)").addUserOption((o) => o.setName("membre").setDescription("Employ\xE9 (r\xE9serv\xE9 \xE0 la direction)")),
   new SlashCommandBuilder().setName("grade").setDescription("Change le grade d'un employ\xE9 (site + r\xF4le Discord)").addUserOption((o) => o.setName("membre").setDescription("L'employ\xE9").setRequired(true)).addStringOption((o) => strOpt(o, "grade", "Nouveau grade", true).addChoices(...GRADES.map((g) => ({ name: g, value: g })))),
@@ -261,6 +262,16 @@ var handlers = {
   async note(i) {
     const r = await site({ action: "cmd_note", as: i.user.id, motif: i.options.getString("motif"), montant: i.options.getNumber("montant") });
     return r.ok ? i.editReply(`\u2705 Note de frais envoy\xE9e : ${r.motif} \xB7 **${money(r.montant)}** (en attente de validation).`) : fail(i, r);
+  },
+  async prestations(i) {
+    await refreshCatalogue();
+    const p = catalogue.prices;
+    const e = new EmbedBuilder().setColor(BLUE).setTitle("\u{1F9FE} Prestations disponibles").setDescription([
+      `\u{1F511} **Double de cl\xE9** \xB7 ${money(p.cle)}`,
+      `\u{1FAAA} **Carte grise** (changement) \xB7 ${money(p.carte)}`,
+      `\u{1FAE7} **Bouteille d'oxyg\xE8ne** \xB7 ${money(p.oxy)} l'unit\xE9`
+    ].join("\n")).setFooter({ text: "Facturer avec /facture" });
+    return i.editReply({ embeds: [e] });
   },
   async effectif(i) {
     const r = await site({ action: "cmd_effectif", as: i.user.id });
