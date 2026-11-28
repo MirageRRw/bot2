@@ -1051,10 +1051,23 @@ async function hasFiche(channel) {
   const msgs = await channel.messages.fetch({ limit: 50 });
   return msgs.some((m) => m.author.id === client.user.id && m.embeds.some((e) => e.title?.startsWith("\u{1F4CB}")));
 }
+var _membersAt = 0;
+async function allMembers(g) {
+  if (Date.now() - _membersAt > 10 * 6e4 || g.members.cache.size < 2) {
+    try {
+      await g.members.fetch();
+      _membersAt = Date.now();
+    } catch (err) {
+      if (g.members.cache.size < 1) throw err;
+      console.error("Liste des membres (cache utilis\xE9) :", err.message);
+    }
+  }
+  return g.members.cache;
+}
 async function syncFiches(g) {
   const res = await site2({ action: "list" });
   if (!res.ok) return `\u26A0\uFE0F Site : ${siteErr2(res)}.`;
-  const members = await g.members.fetch();
+  const members = await allMembers(g);
   let posted = 0, already = 0, absent = 0, noRole = 0, failed = 0;
   for (const f of res.fiches) {
     const m = members.get(f.discord_id);
@@ -1099,7 +1112,7 @@ async function syncMemberGrade(member) {
 async function syncAllGrades(g) {
   const res = await site2({ action: "list" });
   if (!res.ok) return;
-  const members = await g.members.fetch();
+  const members = await allMembers(g);
   let n = 0;
   for (const f of res.fiches) {
     if (f.status !== "approved") continue;
@@ -1306,7 +1319,7 @@ async function onCommand(i) {
   }
   const sub = i.options.getSubcommand();
   if (sub === "sync") {
-    const members = (await g.members.fetch()).filter((m) => !m.user.bot && m.roles.cache.has(EMPLOYEE_ROLE2));
+    const members = (await allMembers(g)).filter((m) => !m.user.bot && m.roles.cache.has(EMPLOYEE_ROLE2));
     let made = 0, fail2 = 0;
     for (const m of members.values()) {
       try {
@@ -1402,7 +1415,7 @@ client.once("clientReady", async () => {
     console.error("\u26A0\uFE0F Commandes NON enregistr\xE9es : " + err.message, JSON.stringify(err.rawError?.errors ?? {}).slice(0, 800));
     await alertStaff("\u26A0\uFE0F Les commandes du bot n'ont pas pu \xEAtre enregistr\xE9es : " + err.message);
   }
-  const members = await g.members.fetch();
+  const members = await allMembers(g);
   let made = 0;
   for (const m of members.values()) {
     if (m.user.bot || !m.roles.cache.has(EMPLOYEE_ROLE2)) continue;
