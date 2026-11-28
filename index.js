@@ -60,6 +60,7 @@ var siteErr = (res) => ({
 var cfg = {};
 var DEFAULTS = {
   logs: env.LOG_CHANNEL_ID,
+  statut: env.STATUS_CHANNEL_ID,
   sanctions: env.SANCTIONS_CHANNEL_ID || "1554230568600997938",
   rapports: env.REPORTS_CHANNEL_ID || "1554230565689888910",
   rc: env.RC_CHANNEL_ID,
@@ -545,6 +546,7 @@ var reasonOpt = (o, req = true) => o.setName("motif").setDescription("Motif").se
 var userOpt = (o, desc = "La personne") => o.setName("membre").setDescription(desc).setRequired(true);
 var CHANNEL_KEYS = [
   ["logs", "Logs du bot"],
+  ["statut", "Statut du bot (en ligne / hors ligne)"],
   ["sanctions", "Sanctions"],
   ["rc", "Recrutements (RC)"],
   ["avis", "Avis"],
@@ -1442,7 +1444,7 @@ client.on("interactionCreate", async (i) => {
 });
 var statusLog = async (color, title, desc, wait = 4e3) => {
   try {
-    const ch = await chan(guild2(), "logs");
+    const ch = await chan(guild2(), "statut") || await chan(guild2(), "logs");
     if (!ch) return;
     const dep = process.env.RAILWAY_DEPLOYMENT_ID ? ` \xB7 d\xE9ploiement \`${process.env.RAILWAY_DEPLOYMENT_ID.slice(0, 8)}\`` : "";
     const e = new EmbedBuilder5().setColor(color).setTitle(title).setDescription(desc + dep).setTimestamp();
