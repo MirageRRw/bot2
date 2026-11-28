@@ -61,6 +61,7 @@ var cfg = {};
 var DEFAULTS = {
   logs: env.LOG_CHANNEL_ID,
   statut: env.STATUS_CHANNEL_ID,
+  monitoring: env.MONITOR_CHANNEL_ID || "1576278963674816563",
   sanctions: env.SANCTIONS_CHANNEL_ID || "1554230568600997938",
   rapports: env.REPORTS_CHANNEL_ID || "1554230565689888910",
   rc: env.RC_CHANNEL_ID,
@@ -547,6 +548,7 @@ var userOpt = (o, desc = "La personne") => o.setName("membre").setDescription(de
 var CHANNEL_KEYS = [
   ["logs", "Logs du bot"],
   ["statut", "Statut du bot (en ligne / hors ligne)"],
+  ["monitoring", "Rapport horaire du bot"],
   ["sanctions", "Sanctions"],
   ["rc", "Recrutements (RC)"],
   ["avis", "Avis"],
@@ -1473,6 +1475,7 @@ client.on("shardResume", () => {
 var shutdown = async (sig) => {
   if (stopping) return;
   stopping = true;
+  await monitorOffline();
   console.log(sig + " re\xE7u : arr\xEAt du bot");
   await statusLog(15548997, "\u{1F534} Bot hors ligne", "Arr\xEAt en cours (red\xE9ploiement, red\xE9marrage ou arr\xEAt manuel). Retour dans quelques instants s\u2019il s\u2019agit d\u2019un red\xE9ploiement.");
   process.exit(0);
@@ -1495,6 +1498,67 @@ process.on("unhandledRejection", (err) => {
     statusLog(16098851, "\u26A0\uFE0F Erreur non g\xE9r\xE9e", ("```" + String(err?.message || err).slice(0, 900) + "```"));
   }
 });
+var STARTED_AT = Date.now();
+var mon = { total: 0, hour: 0, errors: 0, byCmd: {}, msg: null };
+client.on("interactionCreate", (i) => {
+  if (i.isChatInputCommand()) {
+    mon.total++;
+    mon.hour++;
+    mon.byCmd[i.commandName] = (mon.byCmd[i.commandName] || 0) + 1;
+  }
+});
+var fmtUp = (ms) => {
+  const m = Math.floor(ms / 6e4), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60);
+  return (d ? d + " j " : "") + (h || d ? h + " h " : "") + m % 60 + " min";
+};
+async function monitorEmbed(online) {
+  const g = guild2();
+  let apiMs = null;
+  if (online) {
+    const t = Date.now();
+    const r = await site({ action: "catalogue_get" }).catch(() => ({ ok: false }));
+    apiMs = r.ok ? Date.now() - t : null;
+  }
+  const ping = client.ws.ping >= 0 ? Math.round(client.ws.ping) + " ms" : "\u2014";
+  const top = Object.entries(mon.byCmd).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([n, c]) => `/${n} (${c})`).join(", ") || "\u2014";
+  const next = Math.floor((Date.now() + 36e5) / 1e3);
+  const e = new EmbedBuilder5().setColor(online ? 5763719 : 15548997).setTitle(online ? "\u{1F7E2} Bot en ligne" : "\u{1F534} Bot hors ligne").setTimestamp().addFields(
+    { name: "\u23F1\uFE0F En ligne depuis", value: fmtUp(Date.now() - STARTED_AT), inline: true },
+    { name: "\u{1F4E1} Latence Discord", value: ping, inline: true },
+    { name: "\u{1F310} R\xE9ponse du site", value: apiMs == null ? online ? "\u26A0\uFE0F injoignable" : "\u2014" : apiMs + " ms", inline: true },
+    { name: "\u2328\uFE0F Commandes (derni\xE8re heure)", value: String(mon.hour), inline: true },
+    { name: "\u2328\uFE0F Commandes (depuis le d\xE9marrage)", value: String(mon.total), inline: true },
+    { name: "\u{1F465} Membres", value: String(g?.memberCount ?? "?"), inline: true },
+    { name: "\u{1F6A2} Catalogue", value: `${catalogue.boats.length} bateaux \xB7 ${catalogue.locs.length} locations`, inline: true },
+    { name: "\u{1F4BE} M\xE9moire", value: Math.round(process.memoryUsage().rss / 1048576) + " Mo", inline: true },
+    { name: "\u{1F3C6} Les plus utilis\xE9es", value: top.slice(0, 1000) }
+  );
+  if (online) e.setDescription(`Prochaine mise \xE0 jour <t:${next}:R>`);
+  else e.setDescription("Le bot est arr\xEAt\xE9 (red\xE9ploiement, red\xE9marrage ou arr\xEAt manuel).");
+  if (process.env.RAILWAY_DEPLOYMENT_ID) e.setFooter({ text: "D\xE9ploiement " + process.env.RAILWAY_DEPLOYMENT_ID.slice(0, 8) });
+  return e;
+}
+async function monitorPost() {
+  try {
+    const ch = await chan(guild2(), "monitoring");
+    if (!ch) return;
+    const msg = await ch.send({ embeds: [await monitorEmbed(true)], allowedMentions: { parse: [] } });
+    mon.hour = 0;
+    mon.msg = msg;
+    const old = await ch.messages.fetch({ limit: 50 }).catch(() => null);
+    if (old) for (const m of old.values()) if (m.id !== msg.id && m.author.id === client.user.id) await m.delete().catch(() => {
+    });
+  } catch (err) {
+    console.error("Rapport horaire :", err.message);
+  }
+}
+async function monitorOffline() {
+  try {
+    if (!mon.msg) return;
+    await Promise.race([mon.msg.edit({ embeds: [await monitorEmbed(false)] }), new Promise((r) => setTimeout(r, 3e3))]);
+  } catch {
+  }
+}
 client.once("clientReady", async () => {
   const g = guild2();
   if (!g) {
@@ -1523,6 +1587,8 @@ client.once("clientReady", async () => {
   console.log(`Bot pr\xEAt : ${client.user.tag} \xB7 ${made} casier(s) rattrap\xE9(s)`);
   await statusLog(5763719, "\u{1F7E2} Bot en ligne", `${client.user.tag} est d\xE9marr\xE9 \xB7 ${made} casier(s) rattrap\xE9(s) \xB7 ${client.guilds.cache.get(GUILD_ID2)?.memberCount ?? "?"} membres`);
   await syncAllGrades(g).catch((err) => console.error("Synchro grades :", err.message));
+  await monitorPost();
+  setInterval(monitorPost, 60 * 6e4);
   setInterval(() => syncAllGrades(guild2()).catch((err) => console.error("Synchro grades :", err.message)), 10 * 60 * 1e3);
   await lockReports(g);
   start();
